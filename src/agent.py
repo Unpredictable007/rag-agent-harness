@@ -107,6 +107,10 @@ class AgentResult(BaseModel):
     status: str
     security_flags: list[str] = Field(default_factory=list)
     transcript_path: Optional[str] = None
+    backend: str = "messages"
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cost_usd: Optional[float] = None
 
 
 def extract_chunk_ids_from_tool_text(text: str) -> list[str]:
@@ -500,11 +504,13 @@ async def arun_agent(
     anthropic_client: Optional[Any] = None,
     mcp_session: Optional[ClientSession] = None,
     task_id: Optional[str] = None,
+    backend: str = "messages",
 ) -> AgentResult:
     """Asynchronous entrypoint for running the ReAct agent loop.
 
     Connects to the FastMCP server over stdio transport (or uses an existing session),
-    executes the ReAct loop with Anthropic Messages API tool-use, and returns the AgentResult.
+    executes the ReAct loop with Anthropic Messages API tool-use or dispatches to
+    the Claude Agent SDK backend, and returns the AgentResult.
 
     Args:
         task: User query or instruction to resolve.
@@ -514,10 +520,16 @@ async def arun_agent(
         anthropic_client: Optional pre-configured Anthropic client instance.
         mcp_session: Optional pre-connected ClientSession (primarily for tests).
         task_id: Optional task identifier. Generated if not supplied.
+        backend: Execution backend, either 'messages' (default) or 'sdk'.
 
     Returns:
         AgentResult containing final output, citations, trajectory history, and diagnostics.
     """
+    if backend not in ("messages", "sdk"):
+        raise ValueError(
+            f"Unsupported agent backend '{backend}'. Expected 'messages' or 'sdk'."
+        )
+
     resolved_model = model or AGENT_MODEL
     if "claude" not in resolved_model.lower():
         raise ValueError(
@@ -526,6 +538,18 @@ async def arun_agent(
             "(requires Anthropic Claude models, e.g. 'claude-haiku-5-5', 'claude-sonnet-5-5'). "
             "Multi-provider adapter for OpenAI/Gemini is planned."
         )
+
+    if backend == "sdk":
+        from src.agent_sdk import arun_agent_sdk
+
+        return await arun_agent_sdk(
+            task=task,
+            model=resolved_model,
+            max_steps=max_steps,
+            transcripts_path=transcripts_path,
+            task_id=task_id,
+        )
+
     resolved_task_id = task_id or uuid.uuid4().hex[:12]
     resolved_path = transcripts_path or DEFAULT_TRANSCRIPTS_PATH
     client = anthropic_client if anthropic_client is not None else get_anthropic_client()
@@ -575,6 +599,7 @@ def run_agent(
     anthropic_client: Optional[Any] = None,
     mcp_session: Optional[ClientSession] = None,
     task_id: Optional[str] = None,
+    backend: str = "messages",
 ) -> AgentResult:
     """Synchronous convenience wrapper for running the ReAct agent loop."""
     return asyncio.run(
@@ -586,6 +611,7 @@ def run_agent(
             anthropic_client=anthropic_client,
             mcp_session=mcp_session,
             task_id=task_id,
+            backend=backend,
         )
     )
 
@@ -634,6 +660,13 @@ def main() -> None:
         default=None,
         help="Custom path for transcript logging",
     )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="messages",
+        choices=["messages", "sdk"],
+        help="Agent execution backend: 'messages' (default) or 'sdk' (Claude Agent SDK)",
+    )
     args = parser.parse_args()
 
     custom_path = Path(args.transcripts_path) if args.transcripts_path else None
@@ -641,7 +674,10 @@ def main() -> None:
 
     if args.interactive or question is None:
         print("=== PostHog ReAct Documentation Agent (Interactive REPL) ===")
-        print(f"Model: {args.model or AGENT_MODEL} | Max steps: {args.max_steps}")
+        print(
+            f"Model: {args.model or AGENT_MODEL} | Backend: {args.backend} | "
+            f"Max steps: {args.max_steps}"
+        )
         print("Type 'exit' or 'quit' to terminate session.\n")
         while True:
             try:
@@ -654,12 +690,15 @@ def main() -> None:
             if user_input.lower() in ("exit", "quit", "q"):
                 print("Session ended.")
                 break
-            result = run_agent(
-                task=user_input,
-                model=args.model,
-                max_steps=args.max_steps,
-                transcripts_path=custom_path,
-            )
+            repl_kwargs: dict[str, Any] = {
+                "task": user_input,
+                "model": args.model,
+                "max_steps": args.max_steps,
+                "transcripts_path": custom_path,
+            }
+            if args.backend != "messages":
+                repl_kwargs["backend"] = args.backend
+            result = run_agent(**repl_kwargs)
             print(
                 f"\n[Agent status: {result.status} | Steps: {result.steps} | "
                 f"Tool calls: {result.total_tool_calls} | "
@@ -670,12 +709,15 @@ def main() -> None:
             print(result.output.answer)
         return
 
-    result = run_agent(
-        task=question,
-        model=args.model,
-        max_steps=args.max_steps,
-        transcripts_path=custom_path,
-    )
+    run_kwargs: dict[str, Any] = {
+        "task": question,
+        "model": args.model,
+        "max_steps": args.max_steps,
+        "transcripts_path": custom_path,
+    }
+    if args.backend != "messages":
+        run_kwargs["backend"] = args.backend
+    result = run_agent(**run_kwargs)
 
     print("\n=== Agent Result ===")
     print(f"Status: {result.status}")

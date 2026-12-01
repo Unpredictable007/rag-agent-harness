@@ -379,6 +379,7 @@ async def evaluate_task(
     chunk_url_map: dict[str, str],
     transcripts_dir: Path,
     agent_runner: Optional[Callable[..., Any]] = None,
+    backend: str = "messages",
 ) -> TaskEvaluation:
     """Run num_trials evaluations for a given task and aggregate results."""
     trials: list[TrialGrade] = []
@@ -393,13 +394,16 @@ async def evaluate_task(
             if asyncio.iscoroutine(res):
                 res = await res
         else:
-            res = await arun_agent(
-                task=task.question,
-                model=model,
-                max_steps=MAX_STEPS,
-                transcripts_path=transcript_path,
-                task_id=task_trial_id,
-            )
+            agent_kwargs: dict[str, Any] = {
+                "task": task.question,
+                "model": model,
+                "max_steps": MAX_STEPS,
+                "transcripts_path": transcript_path,
+                "task_id": task_trial_id,
+            }
+            if backend != "messages":
+                agent_kwargs["backend"] = backend
+            res = await arun_agent(**agent_kwargs)
 
         grade = grade_trial(task, res, t_idx, chunk_url_map)
         trials.append(grade)
@@ -425,8 +429,13 @@ async def evaluate_suite(
     trials_per_task: int = 3,
     transcripts_dir: Path = DEFAULT_EVAL_TRANSCRIPTS_DIR,
     agent_runner: Optional[Callable[..., Any]] = None,
+    backend: str = "messages",
 ) -> SuiteEvaluation:
     """Execute complete benchmark suite across all tasks and trials."""
+    if backend not in ("messages", "sdk"):
+        raise ValueError(
+            f"Unsupported agent backend '{backend}'. Expected 'messages' or 'sdk'."
+        )
     t_start = time.perf_counter()
     chunk_url_map = get_chunk_url_map()
     transcripts_dir.mkdir(parents=True, exist_ok=True)
@@ -444,6 +453,7 @@ async def evaluate_suite(
             chunk_url_map=chunk_url_map,
             transcripts_dir=transcripts_dir,
             agent_runner=agent_runner,
+            backend=backend,
         )
         task_evaluations.append(task_eval)
         all_trials.extend(task_eval.trials)
@@ -660,6 +670,13 @@ def run_cli() -> None:
         default=str(DEFAULT_EVAL_TRANSCRIPTS_DIR),
         help=f"Directory for saving trial transcripts (default: {DEFAULT_EVAL_TRANSCRIPTS_DIR})",
     )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="messages",
+        choices=["messages", "sdk"],
+        help="Agent execution backend: 'messages' (default) or 'sdk' (Claude Agent SDK)",
+    )
     args = parser.parse_args()
 
     tasks_path = Path(args.tasks_path)
@@ -668,16 +685,20 @@ def run_cli() -> None:
 
     tasks = load_tasks(tasks_path)
     print(f"Loaded {len(tasks)} tasks from {tasks_path}")
-    print(f"Running {args.trials} trials per task using model '{args.model}'...")
-
-    suite_eval = asyncio.run(
-        evaluate_suite(
-            tasks=tasks,
-            model=args.model,
-            trials_per_task=args.trials,
-            transcripts_dir=transcripts_dir,
-        )
+    print(
+        f"Running {args.trials} trials per task using model '{args.model}' "
+        f"(backend: {args.backend})..."
     )
+
+    suite_kwargs: dict[str, Any] = {
+        "tasks": tasks,
+        "model": args.model,
+        "trials_per_task": args.trials,
+        "transcripts_dir": transcripts_dir,
+    }
+    if args.backend != "messages":
+        suite_kwargs["backend"] = args.backend
+    suite_eval = asyncio.run(evaluate_suite(**suite_kwargs))
 
     report_md = generate_markdown_report(suite_eval)
     output_report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -691,5 +712,8 @@ def run_cli() -> None:
     print(f"Report written to: {output_report_path}")
 
 
+main = run_cli
+
+
 if __name__ == "__main__":
-    run_cli()
+    main()
